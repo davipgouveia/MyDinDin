@@ -171,6 +171,13 @@ async function callGroq(apiKey, message, systemPrompt) {
   try {
     data = await send(true)
   } catch (firstError) {
+    // Limite de taxa (429) ou erro do servidor (5xx): tentar de novo sem
+    // as ferramentas só gastaria mais cota — a Groq free, a partir de
+    // 14/12/2026, permite só 100 requisições/dia por modelo. Deixa o
+    // erro subir para o fallback (Gemini) no POST.
+    if (/Groq respondeu (429|5\d\d)/.test(firstError?.message || '')) {
+      throw firstError
+    }
     // Alguns modelos gratuitos falham ao montar a chamada de ferramenta
     // (tool_use_failed). Nesse caso, tenta de novo sem as ferramentas:
     // a conversa continua em texto, em vez de cair no cérebro local.
@@ -259,9 +266,21 @@ export async function POST(request) {
       return NextResponse.json({ error: 'Mensagem vazia.' }, { status: 400 })
     }
 
-    const result = groqKey
-      ? await callGroq(groqKey, normalizedMessage, normalizedSystemPrompt)
-      : await callGemini(geminiKey, normalizedMessage, normalizedSystemPrompt)
+    let result
+    if (groqKey) {
+      try {
+        result = await callGroq(groqKey, normalizedMessage, normalizedSystemPrompt)
+      } catch (groqError) {
+        // Groq fora (ex.: 429 do teto free de 100 req/dia a partir de
+        // 14/12/2026): usa a Gemini, já cadastrada como reserva, em vez
+        // de devolver 500 e cair no cérebro local sem ferramentas.
+        if (!geminiKey) throw groqError
+        console.warn('Groq indisponível, usando Gemini como reserva:', groqError.message)
+        result = await callGemini(geminiKey, normalizedMessage, normalizedSystemPrompt)
+      }
+    } else {
+      result = await callGemini(geminiKey, normalizedMessage, normalizedSystemPrompt)
+    }
 
     return NextResponse.json(result)
   } catch (error) {
